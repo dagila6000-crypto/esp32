@@ -1,0 +1,13 @@
+# CENTRAL EMERGENCY ALERT SYSTEM - Build Progress
+
+## ✅ Phase 1: Project Setup - DONE (July 14, 2026)
+- [x] Tạo Django project `config`
+- [x] Tạo app `emergency`
+- [x] Cấu hình settings: timezone Asia/Ho_Chi_Minh, locale vi-vn
+- [x] Custom User model (AbstractUser) với 6 roles: ADMIN, MANAGER, OPERATOR, CONTRACTOR, BENEFICIARY, STAFF
+- [x] User admin registration với custom fieldsets
+- [x] Migrations thành công
+- [x] Superuser `admin` / `admin123`
+- [x] Server chạy được, admin page accessible (HTTP 302 → login)
+
+## 🔄 Phase 2: Core Models - IN PROGRESS

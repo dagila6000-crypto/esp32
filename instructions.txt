@@ -1,0 +1,223 @@
+# CENTRAL EMERGENCY ALERT SYSTEM — Hướng dẫn chạy
+
+## Yêu cầu hệ thống
+- Python 3.9+
+- pip (Python package manager)
+
+---
+
+## 1. Cài đặt môi trường
+
+### Bước 1: Kích hoạt virtual environment (nếu chưa có)
+```bash
+# Tạo virtual environment (chỉ chạy lần đầu)
+python -m venv venv
+
+# Kích hoạt
+# Windows (Git Bash / CMD):
+venv\Scripts\activate
+
+# Windows (PowerShell):
+# venv\Scripts\Activate.ps1
+
+# Linux / macOS:
+# source venv/bin/activate
+```
+
+### Bước 2: Cài đặt dependencies
+```bash
+pip install django>=4.2,<5.0
+pip install djangorestframework
+```
+
+---
+
+## 2. Chạy migrations
+
+```bash
+python manage.py makemigrations
+python manage.py migrate
+```
+
+---
+
+## 3. Tạo tài khoản Admin (nếu chưa có)
+
+```bash
+python manage.py createsuperuser
+```
+Nhập username, email, password theo hướng dẫn.
+
+> **Tài khoản mặc định (đã tạo sẵn):**
+> - Username: `admin`
+> - Password: `admin123`
+> - Role: `ADMIN`
+
+---
+
+## 4. Khởi động server
+
+```bash
+python manage.py runserver 0.0.0.0:8000
+```
+
+Truy cập:
+
+| URL | Mô tả |
+|-----|-------|
+| http://localhost:8000/admin/ | **Django Admin** — quản lý users, pools, customers, contracts, alerts, invoices, v.v. |
+| http://localhost:8000/api/ | **API Root** — danh sách tất cả REST API endpoints |
+| http://localhost:8000/api/users/ | Users API |
+| http://localhost:8000/api/pools/ | Operator Pools API |
+| http://localhost:8000/api/customers/ | Customers (Beneficiaries) API |
+| http://localhost:8000/api/contracts/ | Contracts API |
+| http://localhost:8000/api/probes/ | Probe Devices API |
+| http://localhost:8000/api/alerts/ | Alerts API |
+| http://localhost:8000/api/invoices/ | Invoices API |
+| http://localhost:8000/api/payments/ | Payments API |
+
+---
+
+## 5. API Authentication
+
+Các API dùng **Session Authentication** (đăng nhập qua `/admin/` hoặc `/api-auth/login/`).
+
+```bash
+# Ví dụ: gọi API với session cookie
+curl -b cookies.txt http://localhost:8000/api/alerts/
+
+# Đăng nhập trước
+curl -c cookies.txt -X POST http://localhost:8000/api-auth/login/ \
+  -d "username=admin&password=admin123"
+```
+
+---
+
+## 6. Alert Workflow API
+
+Gửi action đến alert qua endpoint:
+
+```http
+POST /api/alerts/{id}/action/
+Content-Type: application/json
+
+{
+  "action": "start_callback",
+  "notes": "Calling beneficiary now"
+}
+```
+
+### Các action có sẵn:
+
+| Action | Mô tả | Yêu cầu thêm |
+|--------|-------|-------------|
+| `start_callback` | Bắt đầu callback đến beneficiary | — |
+| `mark_false_alert` | Beneficiary báo nhầm | — |
+| `mark_no_assistance` | Không cần hỗ trợ | — |
+| `mark_assistance_needed` | Cần hỗ trợ | `severity`: LOW/MEDIUM/HIGH/VITAL |
+| `mark_no_reply` | Không trả lời callback | — |
+| `escalate` | Bắt đầu escalation | — |
+| `resolve` | Giải quyết xong | — |
+| `close` | Đóng case | — |
+| `manager_take_over` | Manager can thiệp | — |
+
+---
+
+## 7. Probe Heartbeat API
+
+```http
+POST /api/probes/{id}/heartbeat/
+Content-Type: application/json
+
+{
+  "battery_level": 85,
+  "signal_strength": -65
+}
+```
+
+---
+
+## 8. Cấu trúc project
+
+```
+server/
+├── config/                    # Django project config
+│   ├── settings.py           # Cấu hình Django
+│   ├── urls.py               # URL routing chính
+│   ├── wsgi.py               # WSGI entry point
+│   └── asgi.py               # ASGI entry point
+├── emergency/                 # App chính
+│   ├── models.py             # 14 models (User, Alert, Contract, ...)
+│   ├── admin.py              # Django Admin
+│   ├── services/
+│   │   ├── routing_service.py    # Alert routing engine
+│   │   └── escalation_engine.py  # Escalation plan executor
+│   └── api/
+│       ├── serializers.py    # DRF serializers
+│       ├── views.py          # DRF viewsets
+│       ├── permissions.py    # Role-based permissions
+│       └── urls.py           # API URL routing
+├── manage.py                  # Django CLI
+├── prompt.txt                 # Yêu cầu business rules
+└── already_done.txt           # Theo dõi tiến độ
+```
+
+---
+
+## 9. Kiểm tra hệ thống
+
+```bash
+# Kiểm tra lỗi
+python manage.py check
+
+# Chạy test
+python manage.py test
+```
+
+---
+
+## 10. Seed dữ liệu mẫu (nếu cần)
+
+Tạo một vài dữ liệu để test qua Django Shell:
+
+```bash
+python manage.py shell
+```
+
+```python
+from emergency.models import *
+
+# Tạo users
+mgr = User.objects.create_user(username='manager1', password='123', role='MANAGER')
+op = User.objects.create_user(username='operator1', password='123', role='OPERATOR')
+ctr = User.objects.create_user(username='contractor1', password='123', role='CONTRACTOR')
+
+# Tạo pool
+pool = OperatorPool.objects.create(name='Pool 1', manager=mgr, max_concurrent_alerts=10)
+pool.operators.add(op)
+
+# Tạo customer
+cust = Customer.objects.create(
+    full_name='Nguyen Van A', phone_primary='0901234567',
+    contractor=ctr, address='123 Nguyen Hue, Q1, HCMC'
+)
+
+# Tạo contract
+contract = Contract.objects.create(
+    contractor=ctr, beneficiary=cust,
+    start_date='2025-01-01', monthly_fee=500000,
+    preferred_pool=pool,
+    escalation_plan=[
+        {'step': 1, 'action': 'CALL_CUSTOMER', 'timeout_seconds': 60},
+        {'step': 2, 'action': 'CALL_RELATIVE', 'timeout_seconds': 60},
+        {'step': 3, 'action': 'DISPATCH_AMBULANCE', 'timeout_seconds': 120},
+    ]
+)
+
+# Tạo probe
+probe = ProbeDevice.objects.create(
+    device_id='SOS-BTN-001', device_type='SOS_BUTTON',
+    customer=cust, is_active=True, is_online=True,
+    auth_token='abc123xyz'
+)
+```

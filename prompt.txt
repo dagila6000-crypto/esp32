@@ -1,0 +1,276 @@
+# CENTRAL EMERGENCY ALERT SYSTEM — Business Rules & Workflow Design
+
+## Project Overview
+Design a centralized emergency monitoring system with multi-tenant user roles. Remote IoT probes (SOS buttons, audio monitors, fall sensors, vital sign monitors) send alerts over the internet. Operators process alerts via Django Admin. Managers organize operators into pools and handle edge cases. Contractors sign contracts for beneficiaries. Staff manage contracts and billing. Admins oversee everything.
+
+## Tech Stack
+- Python 3.12+, Django 5.x (LTS), Gunicorn, Caddy, SQLite3
+
+---
+
+## USER ROLES & RESPONSIBILITIES
+
+### ADMIN (System Administrator)
+- Full system access. Creates and manages all user accounts.
+- Configures global settings: alert routing rules, default escalation timeouts, probe registration workflow, system-wide pricing rules.
+- Views all data across all pools, contractors, and beneficiaries.
+- Audits all actions via AlertHistory. Cannot be assigned alerts.
+- Manages system reports: operator performance, pool statistics, contractor revenue, alert response times.
+
+### MANAGER (Pool Manager)
+- Organizes operators into one or more pools. Each pool has a manager.
+- Monitors operator workload and alert queues within their pool(s).
+- Intervenes in alerts that do not follow standard workflow: takes over alert manually, overrides escalation steps, reassigns alerts between operators in their pool.
+- Views read-only data for their pool's beneficiaries (customer contacts, addresses) but cannot modify contracts or billing.
+- Cannot see other pools' data, contracts, invoices, or system settings.
+
+### OPERATOR
+- Receives alerts assigned to their pool. Processes alerts through the callback verification workflow.
+- Can only view and act on alerts assigned to them or unassigned alerts in their pool.
+- Can view read-only customer contact data (relatives, neighbors, phone numbers) only for alerts they are handling.
+- Cannot see contracts, invoices, payments, other operators' closed alerts, or system settings.
+
+### CONTRACTOR
+- Signs monitoring contracts on behalf of beneficiaries (typically families, care facilities, or insurance clients).
+- Views their own contracts, associated beneficiaries, beneficiary probe status, and beneficiary alert history (read-only).
+- Can request contract modifications (creates a ticket for STAFF to process).
+- Cannot see operators, pools, other contractors' data, or system settings.
+
+### BENEFICIARY
+- The person being monitored (elderly individual, patient, at-risk person).
+- Views their own profile (limited editable fields: phone_secondary, language_preference), their own alert history, and their probe device status (battery, online status).
+- Cannot see contracts, invoices, escalation plans, operator identities, or other beneficiaries.
+
+### STAFF (Contract & Billing Staff)
+- Manages all contracts: creates, modifies, renews, suspends.
+- Manages beneficiary records on behalf of contractors.
+- Generates invoices, records payments, tracks payment status.
+- Activates or suspends contracts based on payment status.
+- Views all contractor accounts, all beneficiaries, all invoices, all payments.
+- Cannot see active alerts, operator queues, pool management, or alert processing workflow.
+
+---
+
+## CORE ENTITIES
+
+### User
+Extended base user model with role field. All human actors in the system are Users with one of the six roles above.
+
+### OperatorPool
+A group of operators managed by a manager. Alerts are routed to pools, then to individual operators within the pool. Each pool has a timezone, maximum concurrent alert capacity, and active/inactive status.
+
+### Customer (Beneficiary)
+The monitored individual. Linked to a User account if the beneficiary has login access (optional). Contains contact information, address, GPS location, emergency medical notes, language preference. Linked to a CONTRACTOR who pays for the service. A contractor may have multiple beneficiaries.
+
+### Contract
+Links a CONTRACTOR to a BENEFICIARY. Defines service level (MONITORING_24H, BASIC, PREMIUM, CUSTOM), start/end dates, monthly fee, payment status, and escalation plan. Created and managed by STAFF. If payment is OVERDUE beyond grace period, contract is suspended and probe alerts are disabled.
+
+### CustomerRelative
+Emergency contacts for a beneficiary: family members, friends. Ordered by priority. Flag for who can access the property. Used in escalation plans.
+
+### CustomerNeighbor
+Neighbors who can assist in emergencies. Ordered by priority. Flag for who has a key. Used in escalation plans.
+
+### NearAmbulance
+Ambulance services in the service area. GPS location, service radius, 24-hour availability flag. Used for dispatch actions in escalation.
+
+### NearHospital
+Hospitals with emergency departments. GPS location, trauma unit and cardiac unit flags. Used for alert actions in escalation.
+
+### Alert
+The core workflow entity. Represents one emergency signal from a probe. Contains status, callback result, severity, location, timestamps for each workflow stage, assigned pool, assigned operator, escalation step, and intervention notes.
+
+### AlertHistory
+Audit trail of every status change on an Alert. Immutable. Records who changed it, what changed, when, and notes.
+
+### MonitoringSchedule
+Planned wellness check calls or routine check-ins for a beneficiary. Defines time, days of week, next scheduled check.
+
+### ProbeDevice
+Physical IoT device: SOS button, audio monitor, fall sensor, vital sign monitor. Linked to a beneficiary. Has device ID, device type, firmware, battery level, signal strength, last heartbeat, online status, GPS location. Authenticated via token for API access.
+
+### Invoice
+Periodic billing document for a contractor. Links to a contract and period. Status: DRAFT, SENT, PAID, OVERDUE, CANCELLED.
+
+### Payment
+Recorded payment against an invoice. Links to invoice, amount, method, reference, recorded by staff.
+
+---
+
+## ALERT STATUS WORKFLOW
+
+### Status Definitions
+
+| Status | Meaning | Who Can Set |
+|--------|---------|-------------|
+| IDLE | Probe is monitoring, no active alert. Not a real alert status — used for probe state. | System |
+| ALERT_RECEIVED | Signal received from probe. Awaiting operator assignment. | System (auto) |
+| CALLING_BACK | Operator has initiated callback to beneficiary. | Operator |
+| FALSE_ALERT | Beneficiary confirmed accidental press. | Operator |
+| NO_ASSISTANCE | Beneficiary answered, no help needed. | Operator |
+| ASSISTANCE_NEEDED | Beneficiary answered, needs help. Severity to be selected. | Operator |
+| NO_REPLY | Beneficiary did not answer callback. | System (auto-timeout) or Operator |
+| ESCALATING | Escalation engine is executing the contract's escalation plan step by step. | System (auto) |
+| INTERVENTION_ACTIVE | Help has been dispatched or is in progress. Monitoring continues. | System (auto) or Manager |
+| FOLLOW_UP | Operator is tracking ongoing situation, logging updates. | Operator |
+| RESOLVED | Emergency handled, beneficiary safe. Awaiting auto-close. | Operator or Manager |
+| CLOSED | Case complete, archived. | System (auto after RESOLVED timeout) |
+| MANAGER_INTERVENTION | Manager has manually taken over the alert from standard workflow. | Manager |
+
+### Workflow Rules
+
+1. **ALERT_RECEIVED**
+   - Trigger: Probe sends alert signal.
+   - System identifies beneficiary from probe link.
+   - System identifies active, non-suspended contract.
+   - System routes alert to pool based on contract preference or least-loaded pool.
+   - System auto-assigns to operator in pool with lowest active alert count.
+   - If no operator available, alert remains in pool queue unassigned.
+   - Alert flashes red on all operator screens in the pool.
+   - Sound notification plays for operators.
+
+2. **CALLING_BACK**
+   - Trigger: Operator clicks "Start Callback" on the alert.
+   - System records callback_started_at timestamp.
+   - Operator calls beneficiary phone_primary.
+   - Timer starts: 90 seconds maximum for callback attempt.
+
+3. **Callback Result — Three Branches**
+
+   **A. FALSE_ALERT**
+   - Condition: Beneficiary answers and confirms accidental press.
+   - Operator clicks "False Alert".
+   - Status transitions: CALLING_BACK → FALSE_ALERT → CLOSED (immediate).
+   - AlertHistory records operator and notes.
+   - No escalation. Case ends.
+
+   **B. NO_ASSISTANCE**
+   - Condition: Beneficiary answers, situation is under control, no help needed.
+   - Operator clicks "No Assistance Needed".
+   - Status transitions: CALLING_BACK → NO_ASSISTANCE → CLOSED (immediate).
+   - AlertHistory records operator and notes.
+   - No escalation. Case ends.
+
+   **C. ASSISTANCE_NEEDED**
+   - Condition: Beneficiary answers and requests help, or situation requires intervention.
+   - Operator selects severity: LOW, MEDIUM, HIGH, VITAL.
+   - Operator clicks "Assistance Needed".
+   - Status transitions: CALLING_BACK → ASSISTANCE_NEEDED.
+   - If severity = VITAL, system auto-triggers ESCALATING immediately (bypass operator Escalate button).
+   - If severity = LOW/MEDIUM/HIGH, operator must manually click "Escalate" to trigger escalation engine.
+
+4. **NO_REPLY**
+   - Condition: Beneficiary does not answer within 90 seconds, or line is busy, or voicemail.
+   - Trigger: System auto-detects timeout from callback_started_at, OR operator manually marks "No Reply".
+   - Status transitions: CALLING_BACK → NO_REPLY.
+   - System immediately triggers EscalationEngine (no operator Escalate button needed).
+
+5. **ESCALATING**
+   - Trigger: EscalationEngine runs after ASSISTANCE_NEEDED (operator clicked Escalate) or NO_REPLY (auto).
+   - Engine reads escalation_plan_snapshot from alert (frozen copy of contract plan at alert time).
+   - Engine executes steps sequentially based on escalation_step counter.
+   - Each step has a timeout. If step action is not confirmed complete within timeout, engine auto-advances to next step.
+   - Possible step actions:
+     - CALL_CUSTOMER: Call beneficiary phone again.
+     - CALL_RELATIVE: Call highest-priority emergency contact.
+     - CALL_NEIGHBOR: Call highest-priority neighbor.
+     - DISPATCH_AMBULANCE: Find nearest ambulance within 10km, log dispatch action.
+     - DISPATCH_HOSPITAL: Find nearest hospital within 10km, log alert action.
+     - NOTIFY_MANAGER: Alert pool manager to take manual control.
+   - After each step, escalation_step increments.
+   - If NOTIFY_MANAGER step reached, status becomes MANAGER_INTERVENTION and engine stops.
+   - If all steps exhausted, status becomes INTERVENTION_ACTIVE.
+   - During ESCALATING, operator can view step progress but cannot modify steps unless they are also a Manager.
+
+6. **INTERVENTION_ACTIVE**
+   - Trigger: All escalation steps completed, or help has been dispatched.
+   - Operator or Manager logs ongoing updates in intervention_notes.
+   - Status can transition to FOLLOW_UP if situation is stable but monitoring continues.
+   - Status can transition directly to RESOLVED if situation is fully handled.
+
+7. **FOLLOW_UP**
+   - Trigger: Operator or Manager clicks "Follow Up" during INTERVENTION_ACTIVE.
+   - Used for ongoing situations: ambulance en route, family notified, waiting for updates.
+   - Operator adds notes each time they check in.
+   - Status transitions to RESOLVED when situation ends.
+
+8. **RESOLVED**
+   - Trigger: Operator or Manager clicks "Resolve".
+   - Operator enters resolution notes.
+   - System records resolved_at timestamp.
+   - Alert remains in RESOLVED for 5 minutes to allow final notes or QA review.
+   - After 5 minutes, background task auto-transitions to CLOSED.
+
+9. **CLOSED**
+   - Trigger: Auto from RESOLVED after 5 minutes, or immediate from FALSE_ALERT/NO_ASSISTANCE.
+   - Alert is archived. Read-only for all roles except Admin.
+   - AlertHistory is complete and immutable.
+
+10. **MANAGER_INTERVENTION**
+    - Trigger: Manager clicks "Take Over" on any alert in their pool.
+    - OR: EscalationEngine reaches NOTIFY_MANAGER step.
+    - Manager gains full control: can override escalation steps, reassign to other operators, change severity, manually dispatch resources.
+    - Manager can transition to any status: ESCALATING, INTERVENTION_ACTIVE, FOLLOW_UP, RESOLVED.
+    - Standard operator workflow buttons are disabled for this alert; only Manager actions show.
+
+---
+
+## ESCALATION PLAN RULES
+
+- Each contract has one escalation plan stored as ordered JSON steps.
+- When an alert is created, the system freezes a snapshot of the current plan into the alert record. Changes to the contract plan after alert creation do NOT affect in-progress alerts.
+- Step structure: { "step": 1, "action": "ACTION_NAME", "timeout_seconds": 60, "target": "optional" }
+- Valid actions: CALL_CUSTOMER, CALL_RELATIVE, CALL_NEIGHBOR, DISPATCH_AMBULANCE, DISPATCH_HOSPITAL, NOTIFY_MANAGER.
+- Timeout: maximum seconds to wait for confirmation before auto-advancing to next step.
+- If a step action fails (no contact found, no resource in range), engine logs failure and advances immediately.
+- If operator manually clicks "Escalate" during CALLING_BACK with ASSISTANCE_NEEDED, engine starts from step 1.
+- If NO_REPLY auto-triggers, engine starts from step 1.
+
+---
+
+## ALERT ROUTING RULES
+
+1. Probe sends alert with device_id.
+2. System looks up ProbeDevice by device_id. Must be active and assigned to a beneficiary.
+3. System looks up beneficiary's active contract. Must be active and not suspended (payment_status not OVERDUE beyond grace).
+4. If contract has a preferred_pool configured, route to that pool.
+5. If no preferred_pool, calculate load across all active pools: (active alerts + unassigned queue) / pool max_concurrent.
+6. Route to pool with lowest load ratio.
+7. Within pool, assign to operator with lowest count of non-closed alerts.
+8. If no operator available in pool, alert sits in pool queue with "UNASSIGNED" operator field.
+9. If no valid contract found, alert is logged but rejected — probe owner (contractor) is notified via system notification.
+
+---
+
+## TIMEOUT RULES
+
+| Timeout | Trigger | Action |
+|---------|---------|--------|
+| 30 seconds | ALERT_RECEIVED unassigned | Flash intensifies, sound repeats, manager notified if queue grows |
+| 90 seconds | CALLING_BACK no answer | Auto-transition to NO_REPLY, trigger EscalationEngine |
+| Step timeout | ESCALATING step incomplete | Auto-advance to next step |
+| 5 minutes | RESOLVED | Auto-transition to CLOSED |
+| 5 minutes | ProbeDevice no heartbeat | is_online = False, generate secondary alert (PROBE_OFFLINE) |
+| 30 days | Invoice unpaid | payment_status → OVERDUE, contract suspension warning |
+| 7 days grace | Invoice OVERDUE | contract is_active = False, probe alerts disabled |
+
+---
+
+## PAYMENT & CONTRACT RULES
+
+1. STAFF creates contract with start_date, end_date, monthly_fee, escalation_plan.
+2. System generates invoice monthly for active contracts.
+3. Invoice status: DRAFT → SENT (STAFF action) → PAID (STAFF records payment) or OVERDUE (auto after 30 days).
+4. If invoice OVERDUE and grace period (7 days) expires: contract is_active = False, payment_status = SUSPENDED.
+5. Suspended contract: probe alerts are rejected, beneficiary monitoring stops.
+6. If payment received for overdue invoice: STAFF manually reactivates contract.
+7. CONTRACTOR can view all their invoices and payments but cannot modify.
+
+---
+
+## PROBE RULES
+
+1. ProbeDevice must be registered by ADMIN before deployment. Admin assigns device_id and generates auth token.
+2. Probe is assigned to a beneficiary by STAFF or ADMIN.
+3. Probe sends heartbeat every 60 seconds minimum.
+4. If heartbeat missing for 5 minutes: system
